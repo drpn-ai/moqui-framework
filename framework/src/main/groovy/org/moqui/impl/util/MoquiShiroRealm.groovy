@@ -266,17 +266,20 @@ class MoquiShiroRealm implements Realm, Authorizer {
      * account is read again, uncached and locked to the end of the transaction: a lockout in effect refuses the right
      * password too. A temporary lockout that has run out still lets it through (the count stays until a sign-in clears it).
      * No failed login is counted here: that write runs in a transaction of its own and would wait on this lock.
+     * OC208b: its refusals carry [DISHASH], never loginPrePassword's [DISTMP]/[DISPRM] text, so a caller that equalises
+     * refusal timing (Darpan's collapseLoginFailure) knows the password was already hashed: a decoy hash on top would
+     * make a right-but-refused password the one slow reply in a burst.
      */
     static void refuseIfLockedSincePreCheck(ExecutionContextImpl eci, String userId, String username) {
         EntityValue fresh = eci.entity.find("moqui.security.UserAccount").condition("userId", userId)
                 .useCache(false).forUpdate(true).disableAuthz().one()
         if (fresh == null || !"Y".equals(fresh.getNoCheckSimple("disabled"))) return
         Timestamp disabledAt = (Timestamp) fresh.getNoCheckSimple("disabledDateTime")
-        if (disabledAt == null) throw new DisabledAccountException(eci.resource.expand('Authenticate failed for user ${username} because account is disabled and is not schedule to be automatically re-enabled [DISPRM].',
+        if (disabledAt == null) throw new DisabledAccountException(eci.resource.expand('Authenticate failed for user ${username} because the account was disabled while its password was checked [DISHASH].',
                 '', [username:username]))
         Integer disabledMinutes = eci.ecfi.confXmlRoot.first("user-facade").first("login").attribute("disable-minutes") as Integer ?: 30I
         Timestamp reEnableTime = new Timestamp(disabledAt.getTime() + (disabledMinutes.intValue()*60I*1000I))
-        if (reEnableTime > eci.user.nowTimestamp) throw new ExcessiveAttemptsException(eci.resource.expand('Authenticate failed for user ${username} because account is disabled and will not be re-enabled until ${reEnableTime} [DISTMP].',
+        if (reEnableTime > eci.user.nowTimestamp) throw new ExcessiveAttemptsException(eci.resource.expand('Authenticate failed for user ${username} because the account locked while its password was checked, until ${reEnableTime} [DISHASH].',
                 '', [username:username, reEnableTime:reEnableTime]))
     }
 

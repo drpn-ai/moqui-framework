@@ -136,7 +136,13 @@ along with this software (see the LICENSE.md file). If not, see
                  from="userAccount.successiveFailedLogins ? userAccount.successiveFailedLogins + 1 : 1"/>
             <set field="maxFailures" from="(ec.ecfi.confXmlRoot.first('user-facade').first('login').attribute('max-failures') ?: 3) as Integer"/>
             <!-- if successiveFailedLogins is greater than max in conf then disable account -->
-            <if condition="userAccount.successiveFailedLogins > maxFailures &amp;&amp; userAccount.disabled != 'Y'">
+            <!-- DAR-OPS-029 OC208b: and lock it again once a temporary lockout has run out. Nothing clears disabled='Y' when it
+                 runs out (only a sign-in does), so testing disabled alone never locked again: after the first lockout every
+                 guess counted but none locked, and guessing was unlimited until the next good sign-in. A permanent disable
+                 (no disabledDateTime) and a lockout still running are left as they are. -->
+            <set field="disableMinutes" from="(ec.ecfi.confXmlRoot.first('user-facade').first('login').attribute('disable-minutes') ?: 30) as Integer"/>
+            <set field="lockoutRanOut" from="userAccount.disabled == 'Y' &amp;&amp; userAccount.disabledDateTime != null &amp;&amp; userAccount.disabledDateTime.time + disableMinutes * 60000L &lt;= ec.user.nowTimestamp.time"/>
+            <if condition="userAccount.successiveFailedLogins > maxFailures &amp;&amp; (userAccount.disabled != 'Y' || lockoutRanOut)">
                 <set field="userAccount.disabled" value="Y"/>
                 <set field="userAccount.disabledDateTime" from="ec.user.nowTimestamp"/>
             </if>
