@@ -259,6 +259,27 @@ class MoquiShiroRealm implements Realm, Authorizer {
         }
     }
 
+    /**
+     * DAR-OPS-029 OC208. loginPrePassword checks the lockout on a cached read, before the slow password hash, so every guess
+     * of a parallel burst passes it, and a right one that lands after the burst's counted failures have locked the account
+     * would sign in and clear the lockout (the burst's size, not max-failures, would bound the guesses). After a match the
+     * account is read again, uncached and locked to the end of the transaction: a lockout in effect refuses the right
+     * password too. A temporary lockout that has run out still lets it through (the count stays until a sign-in clears it).
+     * No failed login is counted here: that write runs in a transaction of its own and would wait on this lock.
+     */
+    static void refuseIfLockedSincePreCheck(ExecutionContextImpl eci, String userId, String username) {
+        EntityValue fresh = eci.entity.find("moqui.security.UserAccount").condition("userId", userId)
+                .useCache(false).forUpdate(true).disableAuthz().one()
+        if (fresh == null || !"Y".equals(fresh.getNoCheckSimple("disabled"))) return
+        Timestamp disabledAt = (Timestamp) fresh.getNoCheckSimple("disabledDateTime")
+        if (disabledAt == null) throw new DisabledAccountException(eci.resource.expand('Authenticate failed for user ${username} because account is disabled and is not schedule to be automatically re-enabled [DISPRM].',
+                '', [username:username]))
+        Integer disabledMinutes = eci.ecfi.confXmlRoot.first("user-facade").first("login").attribute("disable-minutes") as Integer ?: 30I
+        Timestamp reEnableTime = new Timestamp(disabledAt.getTime() + (disabledMinutes.intValue()*60I*1000I))
+        if (reEnableTime > eci.user.nowTimestamp) throw new ExcessiveAttemptsException(eci.resource.expand('Authenticate failed for user ${username} because account is disabled and will not be re-enabled until ${reEnableTime} [DISTMP].',
+                '', [username:username, reEnableTime:reEnableTime]))
+    }
+
     @Override
     AuthenticationInfo getAuthenticationInfo(AuthenticationToken token) throws AuthenticationException {
         ExecutionContextImpl eci = ecfi.getEci()
@@ -285,6 +306,8 @@ class MoquiShiroRealm implements Realm, Authorizer {
                             .parameters((Map<String, Object>) [userId:newUserAccount.userId]).requireNewTransaction(true).call()
                     throw new IncorrectCredentialsException(ecfi.resource.expand('Password incorrect for username ${username}','',[username:username]))
                 }
+                // DAR-OPS-029 OC208: the lockout may have been reached while the hash ran
+                refuseIfLockedSincePreCheck(eci, userId, username)
                 // the password is proven: move a row on an older hash type to the current slow hash
                 rehashPasswordIfNeeded(eci, newUserAccount, token)
             }
