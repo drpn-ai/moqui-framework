@@ -215,6 +215,31 @@ public class ContextJavaUtil {
         }
     }
 
+    /** DAR-OPS-029 OC149: a key naming a password, secret, token, key, code, credential, assertion or recovery value, in any
+     *  case and anywhere in the key (currentPassword, apiKey, recoveryCode, challengeToken). Over-masking is the safe side. */
+    private static final java.util.regex.Pattern SENSITIVE_PARAMETER_KEY =
+            java.util.regex.Pattern.compile("(?i)password|passwd|secret|token|key|code|credential|assertion|recovery");
+
+    /** The parameterString an ArtifactHit row stores: simple values only, each cut to 80 chars, 1000 chars in all; a
+     *  sensitive key keeps its name and its value reads *** (OC149: it was a lowercase "password" check only). */
+    public static String hitParameterString(Map<String, Object> parameters) {
+        StringBuilder ps = new StringBuilder();
+        if (parameters == null) return "";
+        for (Map.Entry<String, Object> pme: parameters.entrySet()) {
+            Object value = pme.getValue();
+            if (value == null || value instanceof Map || value instanceof Collection || ObjectUtilities.isEmpty(value)) continue;
+            String key = pme.getKey();
+            if (ps.length() > 0) ps.append(", ");
+            if (key != null && SENSITIVE_PARAMETER_KEY.matcher(key).find()) { ps.append(key).append("=***"); continue; }
+            String valString = value.toString();
+            if (valString.length() > 80) valString = valString.substring(0, 80);
+            ps.append(key).append("=").append(valString);
+        }
+        // is text-long, could be up to 4000, probably don't want that much for data size
+        if (ps.length() > 1000) ps.delete(1000, ps.length());
+        return ps.toString();
+    }
+
     public static class ArtifactHitInfo {
         String visitId, userId;
         boolean isSlowHit;
@@ -264,22 +289,7 @@ public class ContextJavaUtil {
             ahp.put("startDateTime", new Timestamp(startTime));
             ahp.put("runningTimeMillis", new BigDecimal(runningTimeMillis).setScale(6, RoundingMode.HALF_UP));
 
-            if (parameters != null && parameters.size() > 0) {
-                StringBuilder ps = new StringBuilder();
-                for (Map.Entry<String, Object> pme: parameters.entrySet()) {
-                    Object value = pme.getValue();
-                    if (value == null || value instanceof Map || value instanceof Collection || ObjectUtilities.isEmpty(value)) continue;
-                    String key = pme.getKey();
-                    if (key != null && key.contains("password")) continue;
-                    if (ps.length() > 0) ps.append(", ");
-                    String valString = value.toString();
-                    if (valString.length() > 80) valString = valString.substring(0, 80);
-                    ps.append(key).append("=").append(valString);
-                }
-                // is text-long, could be up to 4000, probably don't want that much for data size
-                if (ps.length() > 1000) ps.delete(1000, ps.length());
-                ahp.put("parameterString", ps.toString());
-            }
+            if (parameters != null && parameters.size() > 0) ahp.put("parameterString", hitParameterString(parameters));
             if (outputSize != null) ahp.put("outputSize", outputSize);
             if (errorMessage != null) {
                 ahp.put("wasError", "Y");
