@@ -472,7 +472,9 @@ class ScreenRenderImpl implements ScreenRender {
                     logger.error("Error ending screen transition transaction", e)
                 }
 
-                if (!"false".equals(screenUrlInfo.targetScreen.screenNode.attribute("track-artifact-hit"))) {
+                // DAR-OPS-029 OC217: a transition can opt out on its own (an OAuth callback), not only its whole screen
+                if (!"false".equals(screenUrlInfo.targetScreen.screenNode.attribute("track-artifact-hit")) &&
+                        !"false".equals(targetTransition.transitionNode?.attribute("track-artifact-hit"))) {
                     String riType = ri != null ? ri.type : null
                     sfi.ecfi.countArtifactHit(ArtifactExecutionInfo.AT_XML_SCREEN_TRANS, riType != null ? riType : "",
                             targetTransition.parentScreen.getLocation() + "#" + targetTransition.name,

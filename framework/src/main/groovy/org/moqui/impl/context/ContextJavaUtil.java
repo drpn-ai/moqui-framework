@@ -216,9 +216,49 @@ public class ContextJavaUtil {
     }
 
     /** DAR-OPS-029 OC149: a key naming a password, secret, token, key, code, credential, assertion or recovery value, in any
-     *  case and anywhere in the key (currentPassword, apiKey, recoveryCode, challengeToken). Over-masking is the safe side. */
-    private static final java.util.regex.Pattern SENSITIVE_PARAMETER_KEY =
-            java.util.regex.Pattern.compile("(?i)password|passwd|secret|token|key|code|credential|assertion|recovery");
+     *  case and anywhere in the key (currentPassword, apiKey, recoveryCode, challengeToken). Over-masking is the safe side.
+     *  OC217: and a state, session, cookie, jwt, otp or auth value (an OAuth callback's state, a session id in a link). */
+    private static final java.util.regex.Pattern SENSITIVE_PARAMETER_KEY = java.util.regex.Pattern.compile(
+            "(?i)password|passwd|secret|token|key|code|credential|assertion|recovery|state|session|cookie|jwt|otp|auth");
+    /** OC217: one query pair of a URL (key and value), and a URL's password ({@code scheme://user:pw@host}). */
+    private static final java.util.regex.Pattern URL_QUERY_PAIR = java.util.regex.Pattern.compile("([?&;])([^=&#;\\s]+)=([^&#;\\s]*)");
+    private static final java.util.regex.Pattern URL_PASSWORD =
+            java.util.regex.Pattern.compile("(?i)(\\b[a-z][a-z0-9+.-]*://[^/\\s:@]*:)[^@\\s/]+@");
+    private static final java.util.regex.Pattern TEXT_URL = java.util.regex.Pattern.compile("(?i)\\b[a-z][a-z0-9+.-]*://\\S+");
+    private static final java.util.regex.Pattern TEXT_KEYED_VALUE =
+            java.util.regex.Pattern.compile("([A-Za-z0-9_.-]+)([ \\t]*[=:][ \\t]*)([^\\s;,&]+)");
+
+    /** DAR-OPS-029 OC217: a URL as an ArtifactHit row stores it: its password and every sensitive query value read ***. */
+    public static String maskUrl(String url) {
+        if (url == null || url.isEmpty()) return url;
+        String out = URL_PASSWORD.matcher(url).replaceAll("$1***@");
+        java.util.regex.Matcher pair = URL_QUERY_PAIR.matcher(out);
+        StringBuilder masked = new StringBuilder(out.length());
+        while (pair.find()) {
+            String kept = SENSITIVE_PARAMETER_KEY.matcher(pair.group(2)).find() ? pair.group(1) + pair.group(2) + "=***" : pair.group(0);
+            pair.appendReplacement(masked, java.util.regex.Matcher.quoteReplacement(kept));
+        }
+        pair.appendTail(masked);
+        return masked.toString();
+    }
+
+    /** DAR-OPS-029 OC217: an error text as an ArtifactHit row stores it: each URL masked, and each key=value or key: value
+     *  whose key is sensitive reads key=***. */
+    public static String maskErrorText(String text) {
+        if (text == null || text.isEmpty()) return text;
+        java.util.regex.Matcher url = TEXT_URL.matcher(text);
+        StringBuilder urlsMasked = new StringBuilder(text.length());
+        while (url.find()) url.appendReplacement(urlsMasked, java.util.regex.Matcher.quoteReplacement(maskUrl(url.group())));
+        url.appendTail(urlsMasked);
+        java.util.regex.Matcher keyed = TEXT_KEYED_VALUE.matcher(urlsMasked.toString());
+        StringBuilder masked = new StringBuilder(urlsMasked.length());
+        while (keyed.find()) {
+            String kept = SENSITIVE_PARAMETER_KEY.matcher(keyed.group(1)).find() ? keyed.group(1) + keyed.group(2) + "***" : keyed.group(0);
+            keyed.appendReplacement(masked, java.util.regex.Matcher.quoteReplacement(kept));
+        }
+        keyed.appendTail(masked);
+        return masked.toString();
+    }
 
     /** DAR-OPS-029 (S29 F6): an entity field whose name names a password, secret, token, credential, assertion, recovery,
      *  private or API key, webhook or headers value: its value is not printed (EntityValueBase.toString), so "Error
@@ -280,14 +320,16 @@ public class ContextJavaUtil {
             if (eci.getMessage().hasError()) {
                 StringBuilder errorMessage = new StringBuilder();
                 for (String curErr: eci.getMessage().getErrors()) errorMessage.append(curErr).append(";");
-                if (errorMessage.length() > 255) errorMessage.delete(255, errorMessage.length());
-                this.errorMessage = errorMessage.toString();
+                // OC217: masked before the cut, so a secret cannot lose what marks it one at the 255 boundary
+                String maskedError = maskErrorText(errorMessage.toString());
+                this.errorMessage = maskedError.length() > 255 ? maskedError.substring(0, 255) : maskedError;
             }
             WebFacadeImpl wfi = eci.getWebImpl();
             if (wfi != null) {
-                String fullUrl = wfi.getRequestUrl();
+                // OC217: an OAuth callback's code and state, a session in a link: masked, then (requestUrl) cut to its column
+                String fullUrl = maskUrl(wfi.getRequestUrl());
                 requestUrl = (fullUrl.length() > 255) ? fullUrl.substring(0, 255) : fullUrl;
-                referrerUrl = wfi.getRequest().getHeader("Referer");
+                referrerUrl = maskUrl(wfi.getRequest().getHeader("Referer"));
             }
         }
         EntityValue makeAhiValue(ExecutionContextFactoryImpl ecfi) {
