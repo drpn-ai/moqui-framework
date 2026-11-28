@@ -220,6 +220,18 @@ public class ContextJavaUtil {
     private static final java.util.regex.Pattern SENSITIVE_PARAMETER_KEY =
             java.util.regex.Pattern.compile("(?i)password|passwd|secret|token|key|code|credential|assertion|recovery");
 
+    /** DAR-OPS-029 (S29 F6): an entity field whose name names a password, secret, token, credential, assertion, recovery,
+     *  private or API key, webhook or headers value: its value is not printed (EntityValueBase.toString), so "Error
+     *  creating/updating <value>" log lines never carry a clear-stored bearer value. Narrower than SENSITIVE_PARAMETER_KEY:
+     *  a bare "key" or "code" (recordKey, currencyCode) still prints, since entity rows are full of them. */
+    private static final java.util.regex.Pattern SENSITIVE_FIELD_NAME = java.util.regex.Pattern.compile(
+            "(?i)password|passwd|secret|token|credential|assertion|recovery|apikey|api_key|privatekey|private_key|webhook|headers");
+
+    /** Whether an entity field's value must not be printed (EntityValueBase.toString). */
+    public static boolean isSensitiveFieldName(String fieldName) {
+        return fieldName != null && SENSITIVE_FIELD_NAME.matcher(fieldName).find();
+    }
+
     /** The parameterString an ArtifactHit row stores: simple values only, each cut to 80 chars, 1000 chars in all; a
      *  sensitive key keeps its name and its value reads *** (OC149: it was a lowercase "password" check only). */
     public static String hitParameterString(Map<String, Object> parameters) {

@@ -1393,7 +1393,8 @@ public abstract class EntityValueBase implements EntityValue {
         // masked in a LiteStringMap copy at the field's own index, so a masked value prints in the same form as any other
         LiteStringMap<Object> printable = null;
         if (ed != null) for (FieldInfo fi : ed.entityInfo.allFieldInfoArray) {
-            if (!fi.encrypt || valueMapInternal.getByIString(fi.name, fi.index) == null) continue;
+            if (!(fi.encrypt || org.moqui.impl.context.ContextJavaUtil.isSensitiveFieldName(fi.name))
+                    || valueMapInternal.getByIString(fi.name, fi.index) == null) continue;
             if (printable == null) printable = valueMapInternal.cloneLite();
             printable.putByIString(fi.name, "***", fi.index);
         }
