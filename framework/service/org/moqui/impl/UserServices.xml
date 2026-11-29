@@ -312,7 +312,9 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="newPassword" required="true"/>
             <parameter name="newPasswordVerify" required="true"/>
             <parameter name="requirePasswordChange" default-value="N"/>
-            <parameter name="disabled" default-value="N"/>
+            <parameter name="disabled"><description>Written only when given (DAR-BE-399): a password set leaves the
+                account's disabled state alone unless its caller means to change it, so a lockout started while the
+                password was hashed, or an account an admin disabled, is never re-enabled by the change.</description></parameter>
         </in-parameters>
         <out-parameters>
             <parameter name="passwordIssues" type="Boolean"/>
@@ -396,17 +398,11 @@ along with this software (see the LICENSE.md file). If not, see
                 default; encrypt-hash-type when slow hashing is off) and a fresh salt, and save -->
             <set field="salt" from="ec.ecfi.newPasswordSalt"/>
             <set field="newPasswordHashType" from="ec.ecfi.newPasswordHashType"/>
-            <service-call name="update#moqui.security.UserAccount">
-                <field-map field-name="userId"/>
-                <field-map field-name="currentPassword" from="ec.ecfi.getSimpleHash(newPassword, salt, newPasswordHashType, false)"/>
-                <field-map field-name="passwordSalt" from="salt"/>
-                <field-map field-name="passwordHashType" from="newPasswordHashType"/>
-                <field-map field-name="passwordBase64" value="N"/>
-                <field-map field-name="passwordSetDate" from="ec.user.nowTimestamp"/>
-                <field-map field-name="requirePasswordChange"/>
-                <field-map field-name="resetPassword" from="null"/>
-                <field-map field-name="disabled" from="disabled"/>
-            </service-call>
+            <set field="accountFields" from="[userId:userId, currentPassword:ec.ecfi.getSimpleHash(newPassword, salt, newPasswordHashType, false),
+                    passwordSalt:salt, passwordHashType:newPasswordHashType, passwordBase64:'N', passwordSetDate:ec.user.nowTimestamp,
+                    requirePasswordChange:requirePasswordChange, resetPassword:null]"/>
+            <if condition="disabled"><set field="accountFields.disabled" from="disabled"/></if>
+            <service-call name="update#moqui.security.UserAccount" in-map="accountFields"/>
             <set field="updateSuccessful" from="true"/>
         </actions>
     </service>
