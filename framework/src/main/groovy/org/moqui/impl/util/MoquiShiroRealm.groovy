@@ -127,6 +127,26 @@ class MoquiShiroRealm implements Realm, Authorizer {
         return newUserAccount
     }
 
+    /**
+     * Why ipAllowed refuses this login, or null when it allows it. No ipAllowed on the account or its groups: allowed. Set,
+     * it fails closed where it cannot match: an IPv6 client (the patterns are IPv4; an IPv4-mapped address arrives as IPv4,
+     * UserFacadeImpl.normalizeClientIp) unless a pattern allows every address, and a web login with no client IP. A login
+     * outside a web request (a job, a service) with no client IP keeps the old pass.
+     */
+    static String ipAllowedRefusal(List<String> ipAllowedList, String clientIp, boolean webLogin) {
+        if (ipAllowedList == null || ipAllowedList.isEmpty()) return null
+        if (clientIp == null || clientIp.isEmpty()) return webLogin ? "ipAllowed is set and the web login has no client IP" : null
+        if (clientIp.contains(":")) {
+            for (String patternString in ipAllowedList) for (String pattern in patternString.split(",")) {
+                String p = pattern.trim()
+                if (p == "*" || p == "*.*.*.*") return null
+            }
+            return "ipAllowed is set and client IP ${clientIp} is IPv6, which an IPv4 pattern cannot match".toString()
+        }
+        for (String pattern in ipAllowedList) if (WebUtilities.ip4Matches(pattern, clientIp)) return null
+        return "client IP ${clientIp} is not in ipAllowed ${ipAllowedList}".toString()
+    }
+
     static void loginPostPassword(ExecutionContextImpl eci, EntityValue newUserAccount, AuthenticationToken token) {
         // the password did match, but check a few additional things
         String userId = newUserAccount.getNoCheckSimple("userId")
@@ -161,44 +181,28 @@ class MoquiShiroRealm implements Realm, Authorizer {
         }
 
         // check ipAllowed if on UserAccount or any UserGroup a member of
+        ArrayList<String> ipAllowedList = new ArrayList<>()
+        String uaIpAllowed = newUserAccount.getNoCheckSimple("ipAllowed")
+        if (uaIpAllowed != null && !uaIpAllowed.isEmpty()) ipAllowedList.add(uaIpAllowed)
+
+        EntityList ugmList = eci.entityFacade.find("moqui.security.UserGroupMember")
+                .condition("userId", newUserAccount.getNoCheckSimple("userId"))
+                .disableAuthz().useCache(true).list()
+                .filterByDate(null, null, eci.userFacade.nowTimestamp)
+        ArrayList<String> userGroupIdList = new ArrayList<>()
+        for (EntityValue ugm in ugmList) userGroupIdList.add((String) ugm.get("userGroupId"))
+        userGroupIdList.add("ALL_USERS")
+        EntityList ugList = eci.entityFacade.find("moqui.security.UserGroup")
+                .condition("ipAllowed", EntityCondition.IS_NOT_NULL, null)
+                .condition("userGroupId", EntityCondition.IN, userGroupIdList).disableAuthz().useCache(false).list()
+        for (EntityValue ug in ugList) ipAllowedList.add((String) ug.getNoCheckSimple("ipAllowed"))
+
         String clientIp = eci.userFacade.getClientIp()
-        if (clientIp == null || clientIp.isEmpty()) {
-            if (eci.web != null) logger.warn("Web login with no client IP for userId ${newUserAccount.userId}, not checking ipAllowed")
-        } else {
-            if (clientIp.contains(":")) {
-                logger.warn("Web login with IPv6 client IP ${clientIp} for userId ${newUserAccount.userId}, not checking ipAllowed")
-            } else {
-                ArrayList<String> ipAllowedList = new ArrayList<>()
-                String uaIpAllowed = newUserAccount.getNoCheckSimple("ipAllowed")
-                if (uaIpAllowed != null && !uaIpAllowed.isEmpty()) ipAllowedList.add(uaIpAllowed)
-
-                EntityList ugmList = eci.entityFacade.find("moqui.security.UserGroupMember")
-                        .condition("userId", newUserAccount.getNoCheckSimple("userId"))
-                        .disableAuthz().useCache(true).list()
-                        .filterByDate(null, null, eci.userFacade.nowTimestamp)
-                ArrayList<String> userGroupIdList = new ArrayList<>()
-                for (EntityValue ugm in ugmList) userGroupIdList.add((String) ugm.get("userGroupId"))
-                userGroupIdList.add("ALL_USERS")
-                EntityList ugList = eci.entityFacade.find("moqui.security.UserGroup")
-                        .condition("ipAllowed", EntityCondition.IS_NOT_NULL, null)
-                        .condition("userGroupId", EntityCondition.IN, userGroupIdList).disableAuthz().useCache(false).list()
-                for (EntityValue ug in ugList) ipAllowedList.add((String) ug.getNoCheckSimple("ipAllowed"))
-
-                int ipAllowedListSize = ipAllowedList.size()
-                if (ipAllowedListSize > 0) {
-                    boolean anyMatches = false
-                    for (int i = 0; i < ipAllowedListSize; i++) {
-                        String pattern = (String) ipAllowedList.get(i)
-                        if (WebUtilities.ip4Matches(pattern, clientIp)) {
-                            anyMatches = true
-                            break
-                        }
-                    }
-                    if (!anyMatches) throw new AccountException(
-                            eci.resource.expand('Authenticate failed for user ${newUserAccount.username} because client IP ${clientIp} is not in allowed list for user or group.',
-                            '', [newUserAccount:newUserAccount, clientIp:clientIp]))
-                }
-            }
+        String ipRefusal = ipAllowedRefusal(ipAllowedList, clientIp, eci.web != null)
+        if (ipRefusal != null) {
+            logger.warn("Refusing login for userId ${newUserAccount.userId}: ${ipRefusal}")
+            throw new AccountException(eci.resource.expand('Authenticate failed for user ${newUserAccount.username} because client IP ${clientIp} is not in allowed list for user or group.',
+                    '', [newUserAccount:newUserAccount, clientIp:clientIp]))
         }
 
         // no more auth failures? record the various account state updates, hasLoggedOut=N

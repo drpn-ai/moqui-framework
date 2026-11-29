@@ -25,6 +25,7 @@ import jakarta.servlet.http.HttpSession
 
 import jakarta.websocket.server.HandshakeRequest
 import java.sql.Timestamp
+import java.util.regex.Pattern
 
 import org.apache.shiro.authc.AuthenticationException
 import org.apache.shiro.authc.UsernamePasswordToken
@@ -1014,16 +1015,30 @@ class UserFacadeImpl implements UserFacade {
     }
 
     /** The address without a port or IPv6 brackets: 1.2.3.4:443 and [2001:db8::7]:443 (CloudFront-Viewer-Address) keep the
-     * address; a bare IPv6 address has several colons and no port, so it stays whole. */
+     * address; a bare IPv6 address has several colons and no port, so it stays whole, except an IPv4-mapped one
+     * (::ffff:10.1.2.3, any spelling), which is the IPv4 client it names and reads as plain IPv4 (ipAllowed matches it). */
     static String normalizeClientIp(String clientIp) {
         if (clientIp == null || clientIp.isEmpty()) return clientIp
         if (clientIp.charAt(0) == (char) '[') {
             int closeSqBrIdx = clientIp.indexOf(']')
-            return closeSqBrIdx > 0 ? clientIp.substring(1, closeSqBrIdx) : clientIp.substring(1)
+            return ipv4Mapped(closeSqBrIdx > 0 ? clientIp.substring(1, closeSqBrIdx) : clientIp.substring(1))
         }
         int cipColonIdx = clientIp.indexOf(':')
         if (cipColonIdx >= 0 && cipColonIdx == clientIp.lastIndexOf(':')) return clientIp.substring(0, cipColonIdx)
-        return clientIp
+        return ipv4Mapped(clientIp)
+    }
+
+    private static final Pattern IPV6_LITERAL = Pattern.compile('^[0-9A-Fa-f:.]+$')
+    /** The IPv4 address an IPv4-mapped IPv6 literal names, else the value as given. Only a literal (hex, colons, dots) is
+     * parsed, so InetAddress never looks a name up; Java returns an Inet4Address for a mapped address. */
+    private static String ipv4Mapped(String ip) {
+        if (ip == null || ip.indexOf(':') < 0 || !IPV6_LITERAL.matcher(ip).matches()) return ip
+        try {
+            InetAddress address = InetAddress.getByName(ip)
+            return address instanceof Inet4Address ? address.getHostAddress() : ip
+        } catch (UnknownHostException e) {
+            return ip
+        }
     }
 
     static class UserInfo {
