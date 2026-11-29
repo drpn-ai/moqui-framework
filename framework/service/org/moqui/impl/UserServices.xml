@@ -126,28 +126,74 @@ along with this software (see the LICENSE.md file). If not, see
     </service>
 
     <service verb="increment" noun="UserAccountFailedLogins" authenticate="anonymous-all" allow-remote="false">
+        <description>One failed login, or (DAR-BE-399) one sign-in attempt counted before its guess is compared. The out-parameters
+            say what a count-first caller (MoquiShiroRealm.countLoginAttempt) needs: whether the count was written, whether the
+            account was already refusing sign-ins, and whether this count started a lockout.</description>
         <in-parameters><parameter name="userId" required="true"/></in-parameters>
+        <out-parameters>
+            <parameter name="counted" type="Boolean"><description>True once the count is written; absent when the call failed.</description></parameter>
+            <parameter name="lockedBefore" type="Boolean"><description>The account refused sign-ins before this count: a permanent
+                disable, or a temporary lockout that has not run out.</description></parameter>
+            <parameter name="lockedSince" type="Timestamp"><description>With lockedBefore: when that lockout began (empty for a permanent disable).</description></parameter>
+            <parameter name="lockedAt" type="Timestamp"><description>When this count started a lockout; empty when it started none.</description></parameter>
+        </out-parameters>
         <actions>
             <!-- for-update: guesses landing together must each count; read unlocked, they all read the same count and all
                  but one increment was lost, so the lockout let through several times max-failures. Every caller runs this
                  in a transaction of its own, and the entity-update below takes the same row lock anyway. -->
             <entity-find-one entity-name="moqui.security.UserAccount" value-field="userAccount" for-update="true"/>
+            <set field="maxFailures" from="(ec.ecfi.confXmlRoot.first('user-facade').first('login').attribute('max-failures') ?: 3) as Integer"/>
+            <set field="disableMinutes" from="(ec.ecfi.confXmlRoot.first('user-facade').first('login').attribute('disable-minutes') ?: 30) as Integer"/>
+            <set field="lockoutRanOut" from="userAccount.disabled == 'Y' &amp;&amp; userAccount.disabledDateTime != null &amp;&amp; userAccount.disabledDateTime.time + disableMinutes * 60000L &lt;= ec.user.nowTimestamp.time"/>
+            <set field="lockedBefore" from="userAccount.disabled == 'Y' &amp;&amp; !lockoutRanOut" type="Boolean"/>
+            <set field="lockedSince" from="lockedBefore ? userAccount.disabledDateTime : null"/>
             <set field="userAccount.successiveFailedLogins"
                  from="userAccount.successiveFailedLogins ? userAccount.successiveFailedLogins + 1 : 1"/>
-            <set field="maxFailures" from="(ec.ecfi.confXmlRoot.first('user-facade').first('login').attribute('max-failures') ?: 3) as Integer"/>
             <!-- if successiveFailedLogins is greater than max in conf then disable account -->
             <!-- DAR-OPS-029 OC208b: and lock it again once a temporary lockout has run out. Nothing clears disabled='Y' when it
                  runs out (only a sign-in does), so testing disabled alone never locked again: after the first lockout every
                  guess counted but none locked, and guessing was unlimited until the next good sign-in. A permanent disable
                  (no disabledDateTime) and a lockout still running are left as they are. -->
-            <set field="disableMinutes" from="(ec.ecfi.confXmlRoot.first('user-facade').first('login').attribute('disable-minutes') ?: 30) as Integer"/>
-            <set field="lockoutRanOut" from="userAccount.disabled == 'Y' &amp;&amp; userAccount.disabledDateTime != null &amp;&amp; userAccount.disabledDateTime.time + disableMinutes * 60000L &lt;= ec.user.nowTimestamp.time"/>
             <if condition="userAccount.successiveFailedLogins > maxFailures &amp;&amp; (userAccount.disabled != 'Y' || lockoutRanOut)">
                 <set field="userAccount.disabled" value="Y"/>
                 <set field="userAccount.disabledDateTime" from="ec.user.nowTimestamp"/>
+                <set field="lockedAt" from="userAccount.disabledDateTime"/>
             </if>
             <log level="warn" message="User ${userId} failed logins [${userAccount.successiveFailedLogins}], maxFailures [${maxFailures}], disabled [${userAccount.disabled}]"/>
             <entity-update value-field="userAccount"/>
+            <set field="counted" from="true" type="Boolean"/>
+        </actions>
+    </service>
+
+    <service verb="refund" noun="UserAccountFailedLogin" authenticate="anonymous-all" allow-remote="false">
+        <description>DAR-BE-399: a guess that matched takes back the count increment#UserAccountFailedLogins wrote for it before
+            the compare, and the lockout that count started (lockedAt), if that lockout is still the account's. Nothing changes
+            while a lockout another attempt started is in effect: then open is false and the caller refuses the match. Run in a
+            transaction of its own, by a caller that holds no lock on the account row.</description>
+        <in-parameters>
+            <parameter name="userId" required="true"/>
+            <parameter name="lockedAt" type="Timestamp"><description>The lockedAt increment#UserAccountFailedLogins returned for this attempt.</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="open" type="Boolean"><description>True when the match may stand (the count was taken back); false when
+                a lockout this attempt did not start is in effect; absent when the call failed.</description></parameter>
+        </out-parameters>
+        <actions>
+            <entity-find-one entity-name="moqui.security.UserAccount" value-field="userAccount" for-update="true"/>
+            <set field="disableMinutes" from="(ec.ecfi.confXmlRoot.first('user-facade').first('login').attribute('disable-minutes') ?: 30) as Integer"/>
+            <set field="ownLockout" from="lockedAt != null &amp;&amp; userAccount.disabledDateTime != null &amp;&amp; userAccount.disabledDateTime.time == lockedAt.time" type="Boolean"/>
+            <set field="lockoutInEffect" from="userAccount.disabled == 'Y' &amp;&amp; (userAccount.disabledDateTime == null || userAccount.disabledDateTime.time + disableMinutes * 60000L &gt; ec.user.nowTimestamp.time)" type="Boolean"/>
+            <if condition="lockoutInEffect &amp;&amp; !ownLockout">
+                <set field="open" from="false" type="Boolean"/>
+                <return/>
+            </if>
+            <set field="userAccount.successiveFailedLogins" from="Math.max(0L, ((userAccount.successiveFailedLogins ?: 0) as long) - 1L)"/>
+            <if condition="ownLockout">
+                <set field="userAccount.disabled" value="N"/>
+                <set field="userAccount.disabledDateTime" from="null"/>
+            </if>
+            <entity-update value-field="userAccount"/>
+            <set field="open" from="true" type="Boolean"/>
         </actions>
     </service>
 

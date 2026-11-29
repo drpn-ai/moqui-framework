@@ -297,13 +297,59 @@ class MoquiShiroRealm implements Realm, Authorizer {
         // OC208b: the client sees loginPrePassword's own words (a refusal after a match must not read differently: that
         // would tell a burst which guess was right); the flag tells a caller that equalises timing the hash already ran.
         eci.contextStack.getSharedMap().put(REFUSED_AFTER_PASSWORD_MATCHED, Boolean.TRUE)
-        if (disabledAt == null) throw new DisabledAccountException(eci.resource.expand('Authenticate failed for user ${username} because account is disabled and is not schedule to be automatically re-enabled [DISPRM].',
+        if (disabledAt == null) throw lockoutRefusal(eci, username, null)
+        Integer disabledMinutes = eci.ecfi.confXmlRoot.first("user-facade").first("login").attribute("disable-minutes") as Integer ?: 30I
+        Timestamp reEnableTime = new Timestamp(disabledAt.getTime() + (disabledMinutes.intValue()*60I*1000I))
+        if (reEnableTime > eci.user.nowTimestamp) throw lockoutRefusal(eci, username, disabledAt)
+        eci.contextStack.getSharedMap().remove(REFUSED_AFTER_PASSWORD_MATCHED)
+    }
+
+    /** loginPrePassword's own words for a lockout ([DISPRM] with no disabledAt, else [DISTMP]), so no refusal reads
+     *  differently from another (OC208b). */
+    static AuthenticationException lockoutRefusal(ExecutionContextImpl eci, String username, Timestamp disabledAt) {
+        if (disabledAt == null) return new DisabledAccountException(eci.resource.expand('Authenticate failed for user ${username} because account is disabled and is not schedule to be automatically re-enabled [DISPRM].',
                 '', [username:username]))
         Integer disabledMinutes = eci.ecfi.confXmlRoot.first("user-facade").first("login").attribute("disable-minutes") as Integer ?: 30I
         Timestamp reEnableTime = new Timestamp(disabledAt.getTime() + (disabledMinutes.intValue()*60I*1000I))
-        if (reEnableTime > eci.user.nowTimestamp) throw new ExcessiveAttemptsException(eci.resource.expand('Authenticate failed for user ${username} because account is disabled and will not be re-enabled until ${reEnableTime} [DISTMP].',
+        return new ExcessiveAttemptsException(eci.resource.expand('Authenticate failed for user ${username} because account is disabled and will not be re-enabled until ${reEnableTime} [DISTMP].',
                 '', [username:username, reEnableTime:reEnableTime]))
-        eci.contextStack.getSharedMap().remove(REFUSED_AFTER_PASSWORD_MATCHED)
+    }
+
+    /**
+     * DAR-BE-399: one sign-in attempt, counted before its guess is compared (increment#UserAccountFailedLogins, in a
+     * transaction of its own): its out-parameters [counted, lockedBefore, lockedSince, lockedAt], or null when the count
+     * was not written (a lock wait, a database error), logged at ERROR, and the caller refuses. Aditi 2026-11-29: a count
+     * that cannot be written refuses the sign-in, the right password included (true fail-closed).
+     */
+    static Map<String, Object> countLoginAttempt(ExecutionContextImpl eci, String userId) {
+        return attemptCall(eci, "org.moqui.impl.UserServices.increment#UserAccountFailedLogins", [userId:userId] as Map<String, Object>,
+                "counted", "A sign-in attempt for userId ${userId} could not be counted, so it was refused".toString())
+    }
+
+    /** DAR-BE-399: a matched password takes its attempt's count back (refund#UserAccountFailedLogin): open (true: the match
+     *  may stand; false: a lockout another attempt started is in effect), or null when it could not be written. */
+    static Boolean refundLoginAttempt(ExecutionContextImpl eci, String userId, Timestamp lockedAt) {
+        Map<String, Object> out = attemptCall(eci, "org.moqui.impl.UserServices.refund#UserAccountFailedLogin",
+                [userId:userId, lockedAt:lockedAt] as Map<String, Object>, "open",
+                "A matched sign-in for userId ${userId} could not take its count back, so it was refused".toString())
+        return out == null ? null : (Boolean) out.get("open")
+    }
+
+    /** The call in a transaction of its own; its result when it ran clean and set resultField, else null (logged at ERROR).
+     *  A failed service call adds errors rather than throwing, so the error count is compared too (a failed commit sets no
+     *  error inside the actions). */
+    private static Map<String, Object> attemptCall(ExecutionContextImpl eci, String serviceName, Map<String, Object> parameters,
+                                                   String resultField, String failure) {
+        int errorsBefore = eci.messageFacade.getErrors().size()
+        try {
+            Map<String, Object> out = eci.serviceFacade.sync().name(serviceName).parameters(parameters)
+                    .requireNewTransaction(true).disableAuthz().call()
+            if (out != null && out.get(resultField) != null && eci.messageFacade.getErrors().size() == errorsBefore) return out
+            logger.error("${failure}: ${eci.messageFacade.getErrors().drop(errorsBefore).join('; ') ?: 'no result'}")
+        } catch (Exception e) {
+            logger.error("${failure}: ${e.toString()}")
+        }
+        return null
     }
 
     @Override
@@ -324,15 +370,27 @@ class MoquiShiroRealm implements Realm, Authorizer {
             SimpleByteSource saltBs = new SimpleByteSource(salt)
             info = new SimpleAuthenticationInfo(username, newUserAccount.currentPassword, saltBs, realmName)
             if (!isForceLogin) {
+                // DAR-BE-399: the attempt is counted before the password is checked, in a transaction of its own, so no guess
+                // is ever compared uncounted: a count that cannot be written refuses the attempt, the right password included
+                Map<String, Object> attempt = countLoginAttempt(eci, userId)
+                if (attempt == null) throw new AuthenticationException(eci.resource.expand('Authenticate failed for user ${username} because the attempt could not be counted [CNTFAIL].',
+                        '', [username:username]))
+                // a lockout already in effect refuses without a compare (loginPrePassword's read is cached, so a burst gets
+                // past it): at most max-failures + 1 guesses are compared per lockout, however many arrive together
+                if (Boolean.TRUE.equals(attempt.lockedBefore)) throw lockoutRefusal(eci, username, (Timestamp) attempt.lockedSince)
                 // check the password (credentials for this case)
                 CredentialsMatcher cm = ecfi.getCredentialsMatcher((String) newUserAccount.passwordHashType, "Y".equals(newUserAccount.passwordBase64))
                 if (!cm.doCredentialsMatch(token, info)) {
-                    // if failed on password, increment in new transaction to make sure it sticks
-                    ecfi.serviceFacade.sync().name("org.moqui.impl.UserServices.increment#UserAccountFailedLogins")
-                            .parameters((Map<String, Object>) [userId:newUserAccount.userId]).requireNewTransaction(true).call()
                     throw new IncorrectCredentialsException(ecfi.resource.expand('Password incorrect for username ${username}','',[username:username]))
                 }
-                // DAR-OPS-029 OC208: the lockout may have been reached while the hash ran
+                // DAR-BE-399: the password matched, so the attempt takes its count back (and the lockout its count started);
+                // a refusal after this point (password change required, expired, IP) counts nothing, as before
+                if (refundLoginAttempt(eci, userId, (Timestamp) attempt.lockedAt) == null) {
+                    eci.contextStack.getSharedMap().put(REFUSED_AFTER_PASSWORD_MATCHED, Boolean.TRUE)
+                    throw new AuthenticationException(eci.resource.expand('Authenticate failed for user ${username} because the attempt could not be counted [CNTFAIL].',
+                            '', [username:username]))
+                }
+                // DAR-OPS-029 OC208: a lockout another attempt started may be in effect (the refund then took nothing back)
                 refuseIfLockedSincePreCheck(eci, userId, username)
                 // the password is proven: move a row on an older hash type to the current slow hash
                 rehashPasswordIfNeeded(eci, newUserAccount, token)
