@@ -970,55 +970,59 @@ class UserFacadeImpl implements UserFacade {
             }
         }
 
-        String clientIpHeaderValue = null
+        String clientIp = null
         if (webappName != null && !webappName.isEmpty()) {
             ExecutionContextFactoryImpl.WebappInfo webappInfo = ecfi.getWebappInfo(webappName)
             String clientIpHeader = webappInfo?.clientIpHeader
             // get the header value from http or handshake request
             if (clientIpHeader != null && !clientIpHeader.isEmpty()) {
+                List<String> headerLines = null
                 if (httpRequest != null) {
-                    clientIpHeaderValue = httpRequest.getHeader(clientIpHeader)
+                    Enumeration<String> lines = httpRequest.getHeaders(clientIpHeader)
+                    headerLines = lines != null ? Collections.list(lines) : null
                 } else if (handshakeRequest != null) {
-                    clientIpHeaderValue = handshakeRequest.getHeaders().get(clientIpHeader)?.first()
+                    headerLines = handshakeRequest.getHeaders().get(clientIpHeader)
                 }
+                clientIp = clientIpFromHeader(headerLines)
 
-                if (httpRequest != null && (clientIpHeaderValue == null || clientIpHeaderValue.isEmpty())) {
+                if (httpRequest != null && clientIp == null) {
                     logger.warn("No value found in HTTP request Client IP header ${clientIpHeader}, servlet container reports ${httpRequest.getRemoteAddr()}")
                 }
             }
         }
 
-        // get first entry in header value or request's remote addr
-        String clientIp = null
-        if (clientIpHeaderValue != null && !clientIpHeaderValue.isEmpty()) {
-            clientIp = clientIpHeaderValue.split(",")[0].trim()
-        } else {
-            if (httpRequest != null) {
-                clientIp = httpRequest.getRemoteAddr()
-                // logger.info("httpRequest remote addr clientIp ${clientIp}")
-            } else if (handshakeRequest != null) {
-                // any other way to get websocket client IP? else { clientIpInternal = request.getRemoteAddr() }
-            }
+        // no client IP header value: the request's remote addr
+        if (clientIp == null && httpRequest != null) clientIp = httpRequest.getRemoteAddr()
+        // any other way to get websocket client IP? else { clientIpInternal = request.getRemoteAddr() }
+
+        return normalizeClientIp(clientIp)
+    }
+
+    /**
+     * The client IP from the configured client IP header: the RIGHT-most entry across every line of it. An appending
+     * proxy (AWS ALB, nginx $proxy_add_x_forwarded_for) adds the address it saw last and keeps what the client sent in
+     * front, so every entry left of the last is client-controlled (taking the first let any client pick its own IP, and
+     * with it its per-IP limits). A single-value header (X-Real-IP, CF-Connecting-IP) reads the same. Behind several
+     * appending proxies this is the outer proxy's address, never a client's choice. Null when the last entry is blank.
+     */
+    static String clientIpFromHeader(List<String> headerLines) {
+        if (headerLines == null || headerLines.isEmpty()) return null
+        String value = headerLines.get(headerLines.size() - 1)
+        if (value == null) return null
+        String last = value.substring(value.lastIndexOf(',') + 1).trim()
+        return last.isEmpty() ? null : last
+    }
+
+    /** The address without a port or IPv6 brackets: 1.2.3.4:443 and [2001:db8::7]:443 (CloudFront-Viewer-Address) keep the
+     * address; a bare IPv6 address has several colons and no port, so it stays whole. */
+    static String normalizeClientIp(String clientIp) {
+        if (clientIp == null || clientIp.isEmpty()) return clientIp
+        if (clientIp.charAt(0) == (char) '[') {
+            int closeSqBrIdx = clientIp.indexOf(']')
+            return closeSqBrIdx > 0 ? clientIp.substring(1, closeSqBrIdx) : clientIp.substring(1)
         }
-
-        if (clientIp != null) {
-            // some headers, like CloudFront-Viewer-Address, contain a port as well so remove that
-            int cipColonIdx = clientIp.lastIndexOf(':')
-            if (cipColonIdx >= 0) {
-                // for IPv6 addresses with square braces, only strip before colon if colon after closing square brace
-                int closeSqBrIdx = clientIp.indexOf(']')
-                if (closeSqBrIdx == -1 || closeSqBrIdx < cipColonIdx)
-                    clientIp = clientIp.substring(cipColonIdx + 1)
-            }
-
-            // strip IPv6 square braces if present
-            if (clientIp != null && !clientIp.isEmpty()) {
-                if (clientIp.charAt(0) == (char) '[') clientIp = clientIp.substring(1)
-                if (clientIp.charAt(clientIp.length() - 1) == (char) ']')
-                    clientIp = clientIp.substring(0, clientIp.length() - 1)
-            }
-        }
-
+        int cipColonIdx = clientIp.indexOf(':')
+        if (cipColonIdx >= 0 && cipColonIdx == clientIp.lastIndexOf(':')) return clientIp.substring(0, cipColonIdx)
         return clientIp
     }
 

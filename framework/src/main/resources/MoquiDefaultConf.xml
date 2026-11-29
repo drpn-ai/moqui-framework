@@ -35,8 +35,12 @@
         the header to spoof any of these settings including a client IP address; if the outer-most proxy handles
         X-Forwarded-For by always setting it to its client IP address instead of the common default behavior of
         appending to an existing X-Forwarded-For header then it is fine, but to avoid this set webapp_client_ip_header
-        to something more reliable for the proxy used.
+        to something more reliable for the proxy used. Moqui reads the RIGHT-most entry of the header (every line of it):
+        an appending proxy adds the address it saw last, so entries left of it are whatever the client sent; note that
+        Jetty's own X-Forwarded-For handling takes the LEFT-most, so leaving this empty behind an appending proxy lets a
+        client choose its IP.
 
+        AWS ALB: X-Forwarded-For (append mode, the ALB default; never preserve, which passes the client's header as is)
         nginx-proxy: X-Real-IP (see https://github.com/nginx-proxy/nginx-proxy/blob/main/nginx.tmpl)
         Cloudflare: CF-Connecting-IP (or True-Client-IP if that feature is enabled)
         AWS Cloudfront: CloudFront-Viewer-Address (requires config in Cloudfront origin request policy)
