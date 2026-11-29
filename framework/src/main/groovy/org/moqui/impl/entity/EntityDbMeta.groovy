@@ -501,6 +501,21 @@ class EntityDbMeta {
         return dbResult
     }
 
+    /**
+     * The database's CHARACTER SET / COLLATE for a String column, or "" when the field type's own sql-type already names
+     * either (a component type such as darpan's text-medium-exact: "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE
+     * utf8mb4_0900_bin"). MySQL refuses a column with two COLLATE clauses, so the type's own wins.
+     */
+    static String columnCharsetClause(MNode databaseNode, String sqlType, String javaType) {
+        if (!("String" == javaType || "java.lang.String" == javaType)) return ""
+        String upperType = sqlType != null ? sqlType.toUpperCase() : ""
+        if (upperType.contains(" COLLATE ") || upperType.contains(" CHARACTER SET ")) return ""
+        StringBuilder clause = new StringBuilder()
+        if (databaseNode.attribute("character-set")) clause.append(" CHARACTER SET ").append(databaseNode.attribute("character-set"))
+        if (databaseNode.attribute("collate")) clause.append(" COLLATE ").append(databaseNode.attribute("collate"))
+        return clause.toString()
+    }
+
     void createTable(EntityDefinition ed, Connection sharedCon) {
         if (ed == null) throw new IllegalArgumentException("No EntityDefinition specified, cannot create table")
         if (ed.isViewEntity) throw new IllegalArgumentException("Cannot create table for a view entity")
@@ -517,12 +532,7 @@ class EntityDbMeta {
             String sqlType = efi.getFieldSqlType(fi.type, ed)
             String javaType = fi.javaType
 
-            sql.append(fi.columnName).append(" ").append(sqlType)
-
-            if ("String" == javaType || "java.lang.String" == javaType) {
-                if (databaseNode.attribute("character-set")) sql.append(" CHARACTER SET ").append(databaseNode.attribute("character-set"))
-                if (databaseNode.attribute("collate")) sql.append(" COLLATE ").append(databaseNode.attribute("collate"))
-            }
+            sql.append(fi.columnName).append(" ").append(sqlType).append(columnCharsetClause(databaseNode, sqlType, javaType))
 
             if (fi.isPk || fieldNode.attribute("not-null") == "true") {
                 if (databaseNode.attribute("always-use-constraint-keyword") == "true") sql.append(" CONSTRAINT")
@@ -644,12 +654,7 @@ class EntityDbMeta {
         StringBuilder sql = new StringBuilder("ALTER TABLE ").append(ed.getFullTableName())
         String colName = fi.columnName
         // NOTE: if any databases need "ADD COLUMN" instead of just "ADD", change this to try both or based on config
-        sql.append(" ADD ").append(colName).append(" ").append(sqlType)
-
-        if ("String" == javaType || "java.lang.String" == javaType) {
-            if (databaseNode.attribute("character-set")) sql.append(" CHARACTER SET ").append(databaseNode.attribute("character-set"))
-            if (databaseNode.attribute("collate")) sql.append(" COLLATE ").append(databaseNode.attribute("collate"))
-        }
+        sql.append(" ADD ").append(colName).append(" ").append(sqlType).append(columnCharsetClause(databaseNode, sqlType, javaType))
 
         runSqlUpdate(sql, groupName, sharedCon)
         if (logger.infoEnabled) logger.info("Added column ${colName} to table ${ed.tableName} for field ${fi.name} of entity ${ed.getFullEntityName()} in group ${groupName}")
