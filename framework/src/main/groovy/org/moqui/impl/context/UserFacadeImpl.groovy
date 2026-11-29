@@ -762,10 +762,14 @@ class UserFacadeImpl implements UserFacade {
             return false
         }
 
-        // login user with internalLoginUser()
+        // login user with internalLoginToken(); DAR-OPS-029 OC207d: marked as a key login, which passes a temporary lockout
+        // and clears no password-guess state (MoquiShiroRealm.loginPrePassword, loginPostPassword)
         EntityValue userAccount = eci.getEntity().find("moqui.security.UserAccount")
                 .condition("userId", userLoginKey.userId).disableAuthz().one()
-        return internalLoginUser(userAccount.getString("username"))
+        String keyUsername = userAccount.getString("username")
+        MoquiShiroRealm.ForceLoginToken keyToken = new MoquiShiroRealm.ForceLoginToken(keyUsername, true, true)
+        keyToken.keyLogin = true
+        return internalLoginToken(keyUsername, keyToken)
     }
     @Override String getLoginKey() {
         return getLoginKey(eci.ecfi.getLoginKeyExpireHours())

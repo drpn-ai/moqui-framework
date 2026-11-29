@@ -71,7 +71,11 @@ class MoquiShiroRealm implements Realm, Authorizer {
         return token != null && authenticationTokenClass.isAssignableFrom(token.getClass())
     }
 
-    static EntityValue loginPrePassword(ExecutionContextImpl eci, String username) {
+    static EntityValue loginPrePassword(ExecutionContextImpl eci, String username) { return loginPrePassword(eci, username, false) }
+    /** DAR-OPS-029 OC207d: keyLogin (a live login key, ForceLoginToken.keyLogin) passes a temporary lockout that has not
+     *  run out, and counts nothing for it: a key proves no password and guesses none, and the lockout guards passwords.
+     *  A permanent disable [DISPRM] and a termination [TERM] refuse a key login as before. */
+    static EntityValue loginPrePassword(ExecutionContextImpl eci, String username, boolean keyLogin) {
         EntityValue newUserAccount = eci.entity.find("moqui.security.UserAccount").condition("username", username)
                 .useCache(true).disableAuthz().one()
 
@@ -98,7 +102,7 @@ class MoquiShiroRealm implements Realm, Authorizer {
                 // account temporarily disabled (probably due to excessive attempts
                 Integer disabledMinutes = eci.ecfi.confXmlRoot.first("user-facade").first("login").attribute("disable-minutes") as Integer ?: 30I
                 Timestamp reEnableTime = new Timestamp(newUserAccount.getTimestamp("disabledDateTime").getTime() + (disabledMinutes.intValue()*60I*1000I))
-                if (reEnableTime > eci.user.nowTimestamp) {
+                if (reEnableTime > eci.user.nowTimestamp && !keyLogin) {
                     // only blow up if the re-enable time is not passed
                     eci.service.sync().name("org.moqui.impl.UserServices.increment#UserAccountFailedLogins")
                             .parameter("userId", newUserAccount.userId).requireNewTransaction(true).call()
@@ -198,7 +202,19 @@ class MoquiShiroRealm implements Realm, Authorizer {
         }
 
         // no more auth failures? record the various account state updates, hasLoggedOut=N
-        if (newUserAccount.getNoCheckSimple("successiveFailedLogins") || "Y".equals(newUserAccount.getNoCheckSimple("disabled")) ||
+        // DAR-OPS-029 OC207d: a key login proved no password, so it clears no password-guess state: the failure count and a
+        // temporary lockout stay as they are (else the person's next CLI call would lift the lockout an attacker caused,
+        // and every call would reset the count), and only hasLoggedOut is reset.
+        if (isKeyLogin(token)) {
+            if ("Y".equals(newUserAccount.getNoCheckSimple("hasLoggedOut"))) {
+                try {
+                    eci.service.sync().name("update", "moqui.security.UserAccount")
+                            .parameters([userId:newUserAccount.userId, hasLoggedOut:"N"]).disableAuthz().call()
+                } catch (Exception e) {
+                    logger.warn("Error resetting UserAccount hasLoggedOut", e)
+                }
+            }
+        } else if (newUserAccount.getNoCheckSimple("successiveFailedLogins") || "Y".equals(newUserAccount.getNoCheckSimple("disabled")) ||
                 newUserAccount.getNoCheckSimple("disabledDateTime") != null || "Y".equals(newUserAccount.getNoCheckSimple("hasLoggedOut"))) {
             try {
                 eci.service.sync().name("update", "moqui.security.UserAccount")
@@ -300,7 +316,7 @@ class MoquiShiroRealm implements Realm, Authorizer {
 
         SaltedAuthenticationInfo info = null
         try {
-            EntityValue newUserAccount = loginPrePassword(eci, username)
+            EntityValue newUserAccount = loginPrePassword(eci, username, isKeyLogin(token))
             userId = newUserAccount.getString("userId")
 
             // create the salted SimpleAuthenticationInfo object
@@ -388,8 +404,12 @@ class MoquiShiroRealm implements Realm, Authorizer {
         return cm.doCredentialsMatch(token, info)
     }
 
+    static boolean isKeyLogin(AuthenticationToken token) { return token instanceof ForceLoginToken && ((ForceLoginToken) token).keyLogin }
+
     static class ForceLoginToken extends UsernamePasswordToken {
         boolean saveHistory = true
+        /** DAR-OPS-029 OC207d: set only by UserFacadeImpl.loginUserKey, for a live login key (see loginPrePassword). */
+        boolean keyLogin = false
         ForceLoginToken(final String username, final boolean rememberMe) {
             super (username, 'force', rememberMe)
         }
