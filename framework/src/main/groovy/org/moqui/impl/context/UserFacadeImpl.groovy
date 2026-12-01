@@ -25,12 +25,12 @@ import jakarta.servlet.http.HttpSession
 
 import jakarta.websocket.server.HandshakeRequest
 import java.sql.Timestamp
-import java.util.regex.Pattern
 
 import org.apache.shiro.authc.AuthenticationException
 import org.apache.shiro.authc.UsernamePasswordToken
 import org.apache.shiro.subject.Subject
 import org.apache.shiro.subject.support.DefaultSubjectContext
+import org.apache.shiro.util.ThreadContext
 import org.apache.shiro.web.subject.WebSubjectContext
 import org.apache.shiro.web.subject.support.DefaultWebSubjectContext
 import org.apache.shiro.web.session.HttpServletSession
@@ -116,7 +116,7 @@ class UserFacadeImpl implements UserFacade {
             EntityValue userAccount = (EntityValue) null
             if (sesUsername != null && !sesUsername.isEmpty()) {
                 EntityCondition usernameCond = eci.entityFacade.getConditionFactory()
-                        .makeCondition("username", EntityCondition.ComparisonOperator.EQUALS, username).ignoreCase()
+                        .makeCondition("username", EntityCondition.ComparisonOperator.EQUALS, sesUsername).ignoreCase()
                 userAccount = eci.getEntity().find("moqui.security.UserAccount")
                         .condition(usernameCond).useCache(false).disableAuthz().one()
             }
@@ -260,7 +260,16 @@ class UserFacadeImpl implements UserFacade {
             }
         }
     }
+    /** Drop inherited UserFacade state without Shiro logout (logout would invalidate a still-valid HTTP session). */
+    void resetToAnonymous() {
+        userInfoStack.clear()
+        currentInfo = new UserInfo(this, null)
+        userInfoStack.addFirst(currentInfo)
+        try { ThreadContext.unbindSubject() } catch (Throwable ignored) { }
+    }
+
     void initFromHandshakeRequest(HandshakeRequest request) {
+        resetToAnonymous()
         try {
             this.session = (HttpSession) request.getHttpSession()
         } catch (Throwable t) {
@@ -283,7 +292,6 @@ class UserFacadeImpl implements UserFacade {
         }
 
         Map<String, List<String>> headers = request.getHeaders()
-        Map<String, List<String>> parameters = request.getParameterMap()
         String authzHeader = headers.get("Authorization") ? headers.get("Authorization").get(0) : null
         if (authzHeader != null && authzHeader.length() > 6 && authzHeader.substring(0, 6).equals("Basic ")) {
             String basicAuthEncoded = authzHeader.substring(6).trim()
@@ -302,11 +310,11 @@ class UserFacadeImpl implements UserFacade {
             if (loginKey != null && !loginKey.isEmpty() && !"null".equals(loginKey) && !"undefined".equals(loginKey))
                 this.loginUserKey(loginKey)
         }
-        // api_key / login_key are accepted as headers only. A key in the query string ends up in
-        // load-balancer access logs, proxies and browser history; every Darpan client sends the header.
-        // authUsername/authPassword parameters sign no one in here either (DAR-BE-276).
+        // Do not read api_key / login_key / authUsername from the upgrade query string (same as HTTP body-only).
+        // Callers should send those as headers or rely on the existing HTTP session cookie.
     }
     void initFromHttpSession(HttpSession session) {
+        resetToAnonymous()
         this.session = session
         Subject webSubject = makeEmptySubject()
         if (webSubject.isAuthenticated()) {
@@ -698,7 +706,10 @@ class UserFacadeImpl implements UserFacade {
             // others to consider handling differently (these all inherit from AuthenticationException):
             //     UnknownAccountException, IncorrectCredentialsException, ExpiredCredentialsException,
             //     CredentialsException, LockedAccountException, DisabledAccountException, ExcessiveAttemptsException
-            eci.messageFacade.addError(ae.message)
+            // Public message is the same for unknown user, wrong password, and disabled/terminated so the
+            // client cannot tell those cases apart. Distinct reason stays in the log.
+            logger.warn("Login failed for username ${username}: ${ae.getClass().getSimpleName()}: ${ae.message}")
+            eci.messageFacade.addError(eci.l10n.localize("The username or password is not valid"))
             return false
         }
         return true
@@ -996,7 +1007,7 @@ class UserFacadeImpl implements UserFacade {
         if (clientIp == null && httpRequest != null) clientIp = httpRequest.getRemoteAddr()
         // any other way to get websocket client IP? else { clientIpInternal = request.getRemoteAddr() }
 
-        return normalizeClientIp(clientIp)
+        return clientIp != null ? WebUtilities.canonicalizeClientIp(clientIp) : null
     }
 
     /**
@@ -1012,33 +1023,6 @@ class UserFacadeImpl implements UserFacade {
         if (value == null) return null
         String last = value.substring(value.lastIndexOf(',') + 1).trim()
         return last.isEmpty() ? null : last
-    }
-
-    /** The address without a port or IPv6 brackets: 1.2.3.4:443 and [2001:db8::7]:443 (CloudFront-Viewer-Address) keep the
-     * address; a bare IPv6 address has several colons and no port, so it stays whole, except an IPv4-mapped one
-     * (::ffff:10.1.2.3, any spelling), which is the IPv4 client it names and reads as plain IPv4 (ipAllowed matches it). */
-    static String normalizeClientIp(String clientIp) {
-        if (clientIp == null || clientIp.isEmpty()) return clientIp
-        if (clientIp.charAt(0) == (char) '[') {
-            int closeSqBrIdx = clientIp.indexOf(']')
-            return ipv4Mapped(closeSqBrIdx > 0 ? clientIp.substring(1, closeSqBrIdx) : clientIp.substring(1))
-        }
-        int cipColonIdx = clientIp.indexOf(':')
-        if (cipColonIdx >= 0 && cipColonIdx == clientIp.lastIndexOf(':')) return clientIp.substring(0, cipColonIdx)
-        return ipv4Mapped(clientIp)
-    }
-
-    private static final Pattern IPV6_LITERAL = Pattern.compile('^[0-9A-Fa-f:.]+$')
-    /** The IPv4 address an IPv4-mapped IPv6 literal names, else the value as given. Only a literal (hex, colons, dots) is
-     * parsed, so InetAddress never looks a name up; Java returns an Inet4Address for a mapped address. */
-    private static String ipv4Mapped(String ip) {
-        if (ip == null || ip.indexOf(':') < 0 || !IPV6_LITERAL.matcher(ip).matches()) return ip
-        try {
-            InetAddress address = InetAddress.getByName(ip)
-            return address instanceof Inet4Address ? address.getHostAddress() : ip
-        } catch (UnknownHostException e) {
-            return ip
-        }
     }
 
     static class UserInfo {

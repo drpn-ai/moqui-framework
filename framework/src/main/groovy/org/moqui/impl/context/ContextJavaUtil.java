@@ -215,9 +215,10 @@ public class ContextJavaUtil {
         }
     }
 
-    /** DAR-OPS-029 OC149: a key naming a password, secret, token, key, code, credential, assertion or recovery value, in any
-     *  case and anywhere in the key (currentPassword, apiKey, recoveryCode, challengeToken). Over-masking is the safe side.
-     *  OC217: and a state, session, cookie, jwt, otp or auth value (an OAuth callback's state, a session id in a link). */
+    /** DAR-OPS-029 OC217: a URL query key or error-text key naming a password, secret, token, key, code, credential,
+     *  assertion, recovery, state, session, cookie, jwt, otp or auth value, in any case and anywhere in the key (an OAuth
+     *  callback's state, a session id in a link). Over-masking is the safe side. (ArtifactHit.parameterString uses
+     *  upstream's isSensitiveParameterName, which leaves such parameters out.) */
     private static final java.util.regex.Pattern SENSITIVE_PARAMETER_KEY = java.util.regex.Pattern.compile(
             "(?i)password|passwd|secret|token|key|code|credential|assertion|recovery|state|session|cookie|jwt|otp|auth");
     /** OC217: one query pair of a URL (key and value), and a URL's password ({@code scheme://user:pw@host}). */
@@ -272,26 +273,6 @@ public class ContextJavaUtil {
         return fieldName != null && SENSITIVE_FIELD_NAME.matcher(fieldName).find();
     }
 
-    /** The parameterString an ArtifactHit row stores: simple values only, each cut to 80 chars, 1000 chars in all; a
-     *  sensitive key keeps its name and its value reads *** (OC149: it was a lowercase "password" check only). */
-    public static String hitParameterString(Map<String, Object> parameters) {
-        StringBuilder ps = new StringBuilder();
-        if (parameters == null) return "";
-        for (Map.Entry<String, Object> pme: parameters.entrySet()) {
-            Object value = pme.getValue();
-            if (value == null || value instanceof Map || value instanceof Collection || ObjectUtilities.isEmpty(value)) continue;
-            String key = pme.getKey();
-            if (ps.length() > 0) ps.append(", ");
-            if (key != null && SENSITIVE_PARAMETER_KEY.matcher(key).find()) { ps.append(key).append("=***"); continue; }
-            String valString = value.toString();
-            if (valString.length() > 80) valString = valString.substring(0, 80);
-            ps.append(key).append("=").append(valString);
-        }
-        // is text-long, could be up to 4000, probably don't want that much for data size
-        if (ps.length() > 1000) ps.delete(1000, ps.length());
-        return ps.toString();
-    }
-
     public static class ArtifactHitInfo {
         String visitId, userId;
         boolean isSlowHit;
@@ -332,6 +313,17 @@ public class ContextJavaUtil {
                 referrerUrl = maskUrl(wfi.getRequest().getHeader("Referer"));
             }
         }
+        private static final String[] sensitiveNameParts = {"password", "passwd", "secret", "token", "credential",
+                "apikey", "api_key", "authorization", "passcode", "authcode", "securitycode", "verificationcode",
+                "verifycode", "totp", "cvv", "cardnumber", "sql"};
+        private static final Set<String> sensitiveExactNames = new HashSet<>(Arrays.asList("code", "pin", "otp"));
+        /** Parameter names that may hold credentials or codes, matched ignoring case; these are left out of the hit's parameterString */
+        static boolean isSensitiveParameterName(String name) {
+            String lower = name.toLowerCase();
+            if (sensitiveExactNames.contains(lower)) return true;
+            for (String part : sensitiveNameParts) if (lower.contains(part)) return true;
+            return false;
+        }
         EntityValue makeAhiValue(ExecutionContextFactoryImpl ecfi) {
             EntityValueBase ahp = (EntityValueBase) ecfi.entityFacade.makeValue("moqui.server.ArtifactHit");
             ahp.put("visitId", visitId);
@@ -343,7 +335,22 @@ public class ContextJavaUtil {
             ahp.put("startDateTime", new Timestamp(startTime));
             ahp.put("runningTimeMillis", new BigDecimal(runningTimeMillis).setScale(6, RoundingMode.HALF_UP));
 
-            if (parameters != null && parameters.size() > 0) ahp.put("parameterString", hitParameterString(parameters));
+            if (parameters != null && parameters.size() > 0) {
+                StringBuilder ps = new StringBuilder();
+                for (Map.Entry<String, Object> pme: parameters.entrySet()) {
+                    Object value = pme.getValue();
+                    if (value == null || value instanceof Map || value instanceof Collection || ObjectUtilities.isEmpty(value)) continue;
+                    String key = pme.getKey();
+                    if (key != null && isSensitiveParameterName(key)) continue;
+                    if (ps.length() > 0) ps.append(", ");
+                    String valString = value.toString();
+                    if (valString.length() > 80) valString = valString.substring(0, 80);
+                    ps.append(key).append("=").append(valString);
+                }
+                // is text-long, could be up to 4000, probably don't want that much for data size
+                if (ps.length() > 1000) ps.delete(1000, ps.length());
+                ahp.put("parameterString", ps.toString());
+            }
             if (outputSize != null) ahp.put("outputSize", outputSize);
             if (errorMessage != null) {
                 ahp.put("wasError", "Y");

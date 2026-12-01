@@ -15,6 +15,7 @@
 import org.junit.jupiter.api.Test
 import org.moqui.impl.context.UserFacadeImpl
 import org.moqui.impl.util.MoquiShiroRealm
+import org.moqui.util.WebUtilities
 
 import static org.junit.jupiter.api.Assertions.assertEquals
 import static org.junit.jupiter.api.Assertions.assertNotNull
@@ -50,36 +51,17 @@ class ClientIpTests {
         assertNull(UserFacadeImpl.clientIpFromHeader(["198.51.100.66, "]))
     }
 
-    @Test void aPortIsStrippedAndTheAddressKept() {
-        assertEquals("203.0.113.7", UserFacadeImpl.normalizeClientIp("203.0.113.7:443"))
-        assertEquals("2001:db8::7", UserFacadeImpl.normalizeClientIp("[2001:db8::7]:443"))
-        assertEquals("2001:db8::7", UserFacadeImpl.normalizeClientIp("[2001:db8::7]"))
-        assertEquals("2001:db8::7", UserFacadeImpl.normalizeClientIp("2001:db8::7"))
-        assertEquals("0:0:0:0:0:0:0:1", UserFacadeImpl.normalizeClientIp("0:0:0:0:0:0:0:1"))
-        assertEquals("203.0.113.7", UserFacadeImpl.normalizeClientIp("203.0.113.7"))
-        assertNull(UserFacadeImpl.normalizeClientIp(null))
-    }
-
-    @Test void anIpv4MappedAddressReadsAsIpv4() {
-        ["::ffff:10.1.2.3", "::FFFF:10.1.2.3", "[::ffff:10.1.2.3]:443", "0:0:0:0:0:ffff:10.1.2.3", "::ffff:a01:203"].each {
-            assertEquals("10.1.2.3", UserFacadeImpl.normalizeClientIp(it), it)
-        }
-        // a real IPv6 address, and text that is no literal (never looked up), stay as given
-        assertEquals("2001:db8::7", UserFacadeImpl.normalizeClientIp("2001:db8::7"))
-        assertEquals("::1", UserFacadeImpl.normalizeClientIp("::1"))
-        assertEquals("not:an:ip", UserFacadeImpl.normalizeClientIp("not:an:ip"))
-    }
-
-    /** ipAllowed fails closed where its IPv4 patterns cannot match: the realm used to skip the check for an IPv6 client. */
+    /** ipAllowed matching is upstream's WebUtilities.ipMatches (IPv6 exact after canonicalizeClientIp); the fork keeps only
+     *  the refusal of a web login with no client IP, which upstream lets through with a warning. */
     @Test void ipAllowedRefusesWhatItCannotMatch() {
         assertNull(MoquiShiroRealm.ipAllowedRefusal([], "2001:db8::7", true), "no ipAllowed: nothing changes")
         assertNull(MoquiShiroRealm.ipAllowedRefusal([], null, true))
-        assertNotNull(MoquiShiroRealm.ipAllowedRefusal(["10.1.*"], "2001:db8::7", true), "IPv6 with ipAllowed set: refused")
-        assertNotNull(MoquiShiroRealm.ipAllowedRefusal(["10.1.*"], "2001:db8::7", false))
+        assertNotNull(MoquiShiroRealm.ipAllowedRefusal(["10.1.*"], "2001:db8::7", true), "IPv6 not in an IPv4 list: refused")
+        assertNull(MoquiShiroRealm.ipAllowedRefusal(["2001:db8::7"], "2001:db8::7", true), "IPv6 listed exactly: allowed")
         assertNull(MoquiShiroRealm.ipAllowedRefusal(["10.1.*", "*"], "2001:db8::7", true), "a pattern allowing everyone allows IPv6")
         assertNotNull(MoquiShiroRealm.ipAllowedRefusal(["10.1.*"], null, true), "a web login with no client IP: refused")
         assertNull(MoquiShiroRealm.ipAllowedRefusal(["10.1.*"], null, false), "no web request (a job): passes as before")
-        assertNull(MoquiShiroRealm.ipAllowedRefusal(["10.1.*"], UserFacadeImpl.normalizeClientIp("::ffff:10.1.2.3"), true))
+        assertNull(MoquiShiroRealm.ipAllowedRefusal(["10.1.*"], WebUtilities.canonicalizeClientIp("::ffff:10.1.2.3"), true))
         assertNull(MoquiShiroRealm.ipAllowedRefusal(["192.168.0.1, 10.1.*"], "10.1.2.3", true))
         assertNotNull(MoquiShiroRealm.ipAllowedRefusal(["10.1.*"], "10.2.0.1", true))
     }

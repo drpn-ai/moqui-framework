@@ -129,21 +129,14 @@ class MoquiShiroRealm implements Realm, Authorizer {
 
     /**
      * Why ipAllowed refuses this login, or null when it allows it. No ipAllowed on the account or its groups: allowed. Set,
-     * it fails closed where it cannot match: an IPv6 client (the patterns are IPv4; an IPv4-mapped address arrives as IPv4,
-     * UserFacadeImpl.normalizeClientIp) unless a pattern allows every address, and a web login with no client IP. A login
-     * outside a web request (a job, a service) with no client IP keeps the old pass.
+     * a web login with no client IP is refused (DAR-OPS-029 R10; upstream lets it through with a warning); a login outside
+     * a web request (a job, a service) with no client IP keeps the old pass. Matching is upstream's WebUtilities.ipMatches
+     * (IPv4 patterns, IPv6 exact after canonicalizeClientIp).
      */
     static String ipAllowedRefusal(List<String> ipAllowedList, String clientIp, boolean webLogin) {
         if (ipAllowedList == null || ipAllowedList.isEmpty()) return null
         if (clientIp == null || clientIp.isEmpty()) return webLogin ? "ipAllowed is set and the web login has no client IP" : null
-        if (clientIp.contains(":")) {
-            for (String patternString in ipAllowedList) for (String pattern in patternString.split(",")) {
-                String p = pattern.trim()
-                if (p == "*" || p == "*.*.*.*") return null
-            }
-            return "ipAllowed is set and client IP ${clientIp} is IPv6, which an IPv4 pattern cannot match".toString()
-        }
-        for (String pattern in ipAllowedList) if (WebUtilities.ip4Matches(pattern, clientIp)) return null
+        for (String pattern in ipAllowedList) if (WebUtilities.ipMatches(pattern, clientIp)) return null
         return "client IP ${clientIp} is not in ipAllowed ${ipAllowedList}".toString()
     }
 
@@ -280,6 +273,16 @@ class MoquiShiroRealm implements Realm, Authorizer {
     }
 
     /**
+     * Set on the context's shared map just before the password is compared, and cleared when an attempt starts: every
+     * refusal raised with it set (wrong password, a lockout found after the match, password change required or expired,
+     * IP not allowed) has already spent the slow password hash. loginUser answers each of those, and an unknown account,
+     * with the same words (upstream 4.0.1), so a caller that equalises refusal timing (Darpan's collapseLoginFailure) reads
+     * this instead of the message: no flag means the hash was skipped and a decoy should be spent; a decoy on top of a
+     * spent hash would make that refusal the slow one.
+     */
+    static final String PASSWORD_COMPARED = "moqui.login.passwordCompared"
+
+    /**
      * DAR-OPS-029 OC208. loginPrePassword checks the lockout on a cached read, before the slow password hash, so every guess
      * of a parallel burst passes it, and a right one that lands after the burst's counted failures have locked the account
      * would sign in and clear the lockout (the burst's size, not max-failures, would bound the guesses). After a match the
@@ -287,25 +290,19 @@ class MoquiShiroRealm implements Realm, Authorizer {
      * password too. A temporary lockout that has run out still lets it through (the count stays until a sign-in clears it).
      * No failed login is counted here: that write runs in a transaction of its own and would wait on this lock.
      * OC208b: its refusals read exactly as loginPrePassword's [DISTMP]/[DISPRM] (no client may tell a refusal after a match
-     * from one before it), and it sets REFUSED_AFTER_PASSWORD_MATCHED on the context's shared map, so a caller that
-     * equalises refusal timing (Darpan's collapseLoginFailure) knows the hash already ran: a decoy hash on top would make
-     * a right-but-refused password the one slow reply in a burst. The caller clears the flag before it signs in.
+     * from one before it); PASSWORD_COMPARED, set before the compare, tells a caller that equalises timing the hash ran.
      */
-    static final String REFUSED_AFTER_PASSWORD_MATCHED = "moqui.login.refusedAfterPasswordMatched"
-
     static void refuseIfLockedSincePreCheck(ExecutionContextImpl eci, String userId, String username) {
         EntityValue fresh = eci.entity.find("moqui.security.UserAccount").condition("userId", userId)
                 .useCache(false).forUpdate(true).disableAuthz().one()
         if (fresh == null || !"Y".equals(fresh.getNoCheckSimple("disabled"))) return
         Timestamp disabledAt = (Timestamp) fresh.getNoCheckSimple("disabledDateTime")
         // OC208b: the client sees loginPrePassword's own words (a refusal after a match must not read differently: that
-        // would tell a burst which guess was right); the flag tells a caller that equalises timing the hash already ran.
-        eci.contextStack.getSharedMap().put(REFUSED_AFTER_PASSWORD_MATCHED, Boolean.TRUE)
+        // would tell a burst which guess was right)
         if (disabledAt == null) throw lockoutRefusal(eci, username, null)
         Integer disabledMinutes = eci.ecfi.confXmlRoot.first("user-facade").first("login").attribute("disable-minutes") as Integer ?: 30I
         Timestamp reEnableTime = new Timestamp(disabledAt.getTime() + (disabledMinutes.intValue()*60I*1000I))
         if (reEnableTime > eci.user.nowTimestamp) throw lockoutRefusal(eci, username, disabledAt)
-        eci.contextStack.getSharedMap().remove(REFUSED_AFTER_PASSWORD_MATCHED)
     }
 
     /** loginPrePassword's own words for a lockout ([DISPRM] with no disabledAt, else [DISTMP]), so no refusal reads
@@ -365,6 +362,7 @@ class MoquiShiroRealm implements Realm, Authorizer {
         boolean isForceLogin = token instanceof ForceLoginToken
 
         SaltedAuthenticationInfo info = null
+        eci.contextStack.getSharedMap().remove(PASSWORD_COMPARED)
         try {
             EntityValue newUserAccount = loginPrePassword(eci, username, isKeyLogin(token))
             userId = newUserAccount.getString("userId")
@@ -382,7 +380,8 @@ class MoquiShiroRealm implements Realm, Authorizer {
                 // a lockout already in effect refuses without a compare (loginPrePassword's read is cached, so a burst gets
                 // past it): at most max-failures + 1 guesses are compared per lockout, however many arrive together
                 if (Boolean.TRUE.equals(attempt.lockedBefore)) throw lockoutRefusal(eci, username, (Timestamp) attempt.lockedSince)
-                // check the password (credentials for this case)
+                // check the password (credentials for this case); from here every refusal has spent the hash
+                eci.contextStack.getSharedMap().put(PASSWORD_COMPARED, Boolean.TRUE)
                 CredentialsMatcher cm = ecfi.getCredentialsMatcher((String) newUserAccount.passwordHashType, "Y".equals(newUserAccount.passwordBase64))
                 if (!cm.doCredentialsMatch(token, info)) {
                     throw new IncorrectCredentialsException(ecfi.resource.expand('Password incorrect for username ${username}','',[username:username]))
@@ -390,7 +389,6 @@ class MoquiShiroRealm implements Realm, Authorizer {
                 // DAR-BE-399: the password matched, so the attempt takes its count back (and the lockout its count started);
                 // a refusal after this point (password change required, expired, IP) counts nothing, as before
                 if (refundLoginAttempt(eci, userId, (Timestamp) attempt.lockedAt) == null) {
-                    eci.contextStack.getSharedMap().put(REFUSED_AFTER_PASSWORD_MATCHED, Boolean.TRUE)
                     throw new AuthenticationException(eci.resource.expand('Authenticate failed for user ${username} because the attempt could not be counted [CNTFAIL].',
                             '', [username:username]))
                 }
