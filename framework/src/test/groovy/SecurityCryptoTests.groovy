@@ -44,7 +44,8 @@ class SecurityCryptoTests extends Specification {
         ua != null
         ua.currentPassword != SecurityTestSupport.ALL_PASSWORD
         (ua.currentPassword as String).length() >= 32
-        ua.passwordHashType == "SHA-256" || ua.passwordHashType == null
+        // drpn-ai fork (DAR-BE-268): new passwords take the slow hash type (PBKDF2WithHmacSHA256 by default), not SHA-256
+        ua.passwordHashType == ecfi.newPasswordHashType
     }
 
     def "getSimpleHash round-trips with credentials matcher"() {
