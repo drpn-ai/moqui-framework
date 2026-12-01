@@ -369,7 +369,18 @@ public class WebUtilities {
         return true;
     }
 
+    /** drpn-ai fork (DAR-BE-435): text InetAddress.getByName parses as an IPv6 literal without a DNS lookup: hex digits, colons
+     *  and dots only, with at least one colon (a zone index after '%' is ignored). Anything else, a name above all, would be
+     *  looked up, so whoever controls that name would pick the client address (and every request would send a lookup out). */
+    private static final java.util.regex.Pattern IPV6_LITERAL_SHAPE = java.util.regex.Pattern.compile("^[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*$");
+    private static boolean isIpv6LiteralShape(String ip) {
+        if (ip == null) return false;
+        int pct = ip.indexOf('%');
+        return IPV6_LITERAL_SHAPE.matcher(pct >= 0 ? ip.substring(0, pct) : ip).matches();
+    }
+
     private static String normalizeIpLiteral(String ip) {
+        if (!isIpv6LiteralShape(ip)) return ip;
         try {
             InetAddress addr = InetAddress.getByName(ip);
             String host = addr.getHostAddress();
@@ -397,7 +408,9 @@ public class WebUtilities {
             boolean addrV6 = canonAddr.indexOf(':') >= 0;
             if (patternV6 || addrV6) {
                 if (ipv6Equal(pattern, canonAddr)) return true;
-            } else if (ip4Matches(pattern, canonAddr)) {
+            } else if (isDottedIpv4(canonAddr) && ip4Matches(pattern, canonAddr)) {
+                // drpn-ai fork (DAR-BE-435): only a dotted IPv4 address; ip4Matches walks the pattern's segments alone, so
+                // 127.0.0.1.nip.io (or 10.1.2.3.anything) would match 127.0.0.1
                 return true;
             }
         }
@@ -406,6 +419,7 @@ public class WebUtilities {
 
     private static boolean ipv6Equal(String a, String b) {
         if (a.equals(b)) return true;
+        if (!isIpv6LiteralShape(a) || !isIpv6LiteralShape(b)) return false;
         try {
             byte[] ba = InetAddress.getByName(a).getAddress();
             byte[] bb = InetAddress.getByName(b).getAddress();
