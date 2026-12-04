@@ -34,6 +34,11 @@ allprojects {
     tasks.withType(JavaForkOptions) {
         jvmArgs '-Djava.awt.headless=true'
     }
+    // DRP-190: Gradle compiles Groovy in a worker daemon capped at 512 MB; since the 4.0.1 merge (Groovy 5.1.1)
+    // :framework:compileGroovy ran out of it on GitHub runners (darpan CI, the agent's backend assembly). Build only.
+    tasks.withType(GroovyCompile) {
+        groovyOptions.forkOptions.memoryMaximumSize = '2g'
+    }
     repositories {
         mavenCentral()
     }
