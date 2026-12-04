@@ -1081,7 +1081,10 @@ class ScreenDefinition {
                     if (tree != null) {
                         tree.sendSubNodeJson()
                     } else {
-                        throw new BaseArtifactException("Could not find form or tree named ${partName} in screen ${parentScreen.getScreenName()} so cannot run its actions")
+                        // Darpan DRP-194: an unknown name is a missing resource (404, logged at warn), not a server error;
+                        // scanners probe paths like /actions/.env and each one returned 500 with a stack trace
+                        throw new org.moqui.impl.webapp.ScreenResourceNotFoundException(parentScreen, extraPathList, parentScreen,
+                                partName, null, null)
                     }
                 }
             } else {
